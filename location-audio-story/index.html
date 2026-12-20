@@ -326,7 +326,7 @@ function haversine(lat1, lon1, lat2, lon2) {
       estimate a lot, a sloppy fix barely moves it.                        */
 
 const smooth = {
-  lat: null, lon: null, acc: null, time: 0,
+  lat: null, lon: null, acc: null, time: 0, rejects: 0,
   alt: null, altAcc: null,   // GPS altitude: ±10-50m in cities; only useful for large height gaps
   push(fix) {
     const { latitude: lat, longitude: lon, accuracy: acc } = fix.coords;
@@ -336,9 +336,19 @@ const smooth = {
       const dt = Math.max((t - this.time) / 1000, 0.5);
       const d = haversine(this.lat, this.lon, lat, lon);
       if (d / dt > 12 && d > acc + (this.acc || 0)) {
-        log(`fix rejected: implied speed ${(d / dt).toFixed(1)}m/s (jump ${d.toFixed(0)}m)`);
-        return false;
+        // A real relocation (train, car, GPS re-lock) looks like a persistent
+        // "jump": after 3 consecutive rejections, trust it and re-lock there.
+        this.rejects++;
+        if (this.rejects < 3) {
+          log(`fix rejected: implied speed ${(d / dt).toFixed(1)}m/s (jump ${d.toFixed(0)}m)`);
+          return false;
+        }
+        log(`position re-locked after ${this.rejects} consistent jumps (${d.toFixed(0)}m)`);
+        this.lat = lat; this.lon = lon; this.acc = acc;
+        this.rejects = 0; this.time = t;
+        return true;
       }
+      this.rejects = 0;
       // weight: good accuracy -> alpha near 0.85, poor accuracy -> alpha near 0.25
       const alpha = Math.min(0.85, Math.max(0.25, 15 / acc));
       this.lat += (lat - this.lat) * alpha;
@@ -362,7 +372,7 @@ const smooth = {
     return true;
   },
   reset() {
-    this.lat = null; this.lon = null; this.acc = null; this.time = 0;
+    this.lat = null; this.lon = null; this.acc = null; this.time = 0; this.rejects = 0;
     this.alt = null; this.altAcc = null;
   }
 };
@@ -700,8 +710,26 @@ function drain() {
   if (playing || queue.length === 0) return;
   const spot = queue.shift();
   playing = true;
-  setNowPlaying(`▶ ${spot.name}`);
-  const done = () => { playing = false; setNowPlaying(`✓ ${spot.name}`); drain(); };
+  // "__nav…" etc. are internal ids — show the spoken text instead
+  const label = spot.name && !spot.name.startsWith("__")
+    ? spot.name
+    : (spot.text || "").slice(0, 40) + "…";
+  setNowPlaying(`▶ ${label}`);
+
+  // Watchdog: on iOS/Chrome, onend sometimes never fires (screen lock,
+  // engine hiccup). Estimate a generous duration from text length and
+  // force-advance the queue if the callback never comes.
+  let finished = false;
+  const estMs = Math.min(240000, 8000 + buildScript(spot).length * 250);
+  const watchdog = setTimeout(() => { log(`tts watchdog fired for ${label}`); done(); }, estMs);
+  const done = () => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(watchdog);
+    playing = false;
+    setNowPlaying(`✓ ${label}`);
+    drain();
+  };
 
   if (spot.audioUrl) {
     player.src = spot.audioUrl;
@@ -743,10 +771,16 @@ function speak(spot, done) {
   const u = new SpeechSynthesisUtterance(`${title}${buildScript(spot)}`);
   u.lang = spot.lang || ttsLang();
   u.rate = 1.0;
-  u.onend = done;
-  u.onerror = done;
+  // Chrome/iOS pause long utterances; a periodic resume() keeps them going.
+  const ticker = setInterval(() => {
+    if (!speechSynthesis.speaking) { clearInterval(ticker); return; }
+    speechSynthesis.resume();
+  }, 5000);
+  u.onend = () => { clearInterval(ticker); done(); };
+  u.onerror = () => { clearInterval(ticker); done(); };
   speechSynthesis.cancel();
-  speechSynthesis.speak(u);
+  // speak() immediately after cancel() is swallowed on some engines — defer a tick
+  setTimeout(() => speechSynthesis.speak(u), 80);
 }
 
 /* iOS Safari unlocks audio/TTS only inside a user gesture — prime both. */
@@ -796,8 +830,14 @@ function onFix(fix) {
 }
 
 function onGpsError(err) {
-  log("GPS error: " + err.message);
-  setNowPlaying("⚠️ 位置情報を取得できません。設定 > プライバシー > 位置情報サービス でSafariを許可してください。");
+  // code 3 = timeout: normal between fixes (tunnels, indoors) — never alarm the user
+  if (err.code === 3) { log("GPS timeout (waiting for next fix)"); return; }
+  log(`GPS error (code ${err.code}): ${err.message || "no detail"}`);
+  if (err.code === 1) {
+    setNowPlaying("⚠️ 位置情報が許可されていません。設定 > プライバシー > 位置情報サービス でSafariを許可してください。");
+  } else {
+    setNowPlaying("⚠️ 位置情報を一時的に取得できません。空の開けた場所でお待ちください。");
+  }
 }
 
 function start() {
@@ -841,6 +881,7 @@ function simGoto(spot) {
   if (watchId !== null) { navigator.geolocation.clearWatch(watchId); watchId = null; }
   if (!running) start();
   if (simTimer) clearInterval(simTimer);
+  smooth.reset(); // teleport: don't fight the jump filter
   // Feed noisy fixes around the spot so dwell/smoothing logic is exercised.
   simTimer = setInterval(() => {
     const jitter = () => (Math.random() - 0.5) * 0.0002; // ~±11m
