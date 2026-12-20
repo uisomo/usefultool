@@ -1,0 +1,16 @@
+{
+  "name": "machiaruki-guide",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Native iOS wrapper (Capacitor) around the location-audio-story web app",
+  "scripts": {
+    "sync-web": "mkdir -p www && cp ../location-audio-story/index.html ../location-audio-story/planner.html www/ && npx cap sync ios"
+  },
+  "dependencies": {
+    "@capacitor/core": "^7.0.0",
+    "@capacitor/ios": "^7.0.0"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^7.0.0"
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "appId": "com.uisomo.machiaruki",
+  "appName": "まち歩きガイド",
+  "webDir": "www",
+  "ios": {
+    "contentInset": "always"
+  }
+}

@@ -670,7 +670,7 @@ let recog = null, listening = false;
 document.getElementById("btnMic").addEventListener("click", () => {
   primeAudio();
   if (!SR) {
-    alert("このブラウザは音声認識に未対応です。下の入力欄から文字で質問してください。/ Speech recognition unsupported here — type your question below.");
+    alert("この環境では音声認識ボタンが使えません。下の入力欄をタップし、キーボードのマイク(音声入力)で話して質問してください。/ Push-to-talk is unavailable here. Tap the text box below and use the keyboard's microphone (dictation) instead.");
     return;
   }
   const btn = document.getElementById("btnMic");
