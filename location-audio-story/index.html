@@ -115,7 +115,7 @@
       事前登録なしで、いま居る場所の周囲にあるWikipedia記事(史跡・建物・企業本社など)を探して読み上げます。言語設定がEnglishなら英語版Wikipediaを検索し英語で読み上げます。通信が必要です。
     </p>
     <label class="opt">歩きながら自動発見 / Auto-discover while walking
-      <input type="checkbox" id="chkAutoWiki" style="width:22px;height:22px"></label>
+      <input type="checkbox" id="chkAutoWiki" checked style="width:22px;height:22px"></label>
     <div class="row">
       <button id="btnWikiSearch">🔎 近くを検索 / Search nearby</button>
     </div>
@@ -434,7 +434,16 @@ function evaluateSpots() {
   }
   renderStatus(nearest);
   renderSpotList();
-  announceNav();
+  // Curated sample spots are all in central Tokyo. If we're far from every one,
+  // don't announce a "next stop" hundreds of km away — rely on live discovery.
+  if (nearest && nearest._dist < 5000) announceNav();
+  else if (nearest && !evaluateSpots.warned) {
+    evaluateSpots.warned = true;
+    log(`registered spots are ${(nearest._dist / 1000).toFixed(0)}km away — using live Wikipedia discovery here`);
+    setNowPlaying(OPT.lang === "en"
+      ? "📍 No saved stories near you — discovering nearby places from Wikipedia…"
+      : "📍 この近くに登録スポットはありません。Wikipediaから周辺の話題を自動で探します…");
+  }
   autoWiki();
 }
 
@@ -991,17 +1000,35 @@ document.getElementById("btnTestVoice").addEventListener("click", () => {
    Free, no API key, CORS-enabled (origin=*). Finds geotagged articles near
    the current position and reads their intro aloud in the chosen language. */
 
+const autoWikiEl = document.getElementById("chkAutoWiki");
+autoWikiEl.checked = localStorage.getItem("lag_autowiki_v1") !== "0";
+autoWikiEl.addEventListener("change", () => {
+  localStorage.setItem("lag_autowiki_v1", autoWikiEl.checked ? "1" : "0");
+  lastAutoWiki = 0;
+});
 const heardWiki = new Set();   // pageids already narrated this session
 let lastAutoWiki = 0;
 
-function wikiHost() { return OPT.lang === "en" ? "en.wikipedia.org" : "ja.wikipedia.org"; }
+function wikiHost() { return wikiHostOverride || (OPT.lang === "en" ? "en.wikipedia.org" : "ja.wikipedia.org"); }
 
-async function wikiNearby(lat, lon, radius, limit) {
-  const url = `https://${wikiHost()}/w/api.php?action=query&list=geosearch` +
+let wikiHostOverride = null;   // set when ja has nothing here (e.g. abroad) -> use en
+async function wikiNearbyOn(host, lat, lon, radius, limit) {
+  const url = `https://${host}/w/api.php?action=query&list=geosearch` +
     `&gscoord=${lat.toFixed(6)}%7C${lon.toFixed(6)}&gsradius=${radius}&gslimit=${limit}` +
     `&format=json&origin=*`;
-  const j = await (await fetch(url)).json();
+  const r = await fetch(url);
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  const j = await r.json();
   return (j.query && j.query.geosearch) || [];
+}
+async function wikiNearby(lat, lon, radius, limit) {
+  wikiHostOverride = null;
+  let res = await wikiNearbyOn(wikiHost(), lat, lon, radius, limit);
+  if (!res.length && OPT.lang !== "en") {
+    res = await wikiNearbyOn("en.wikipedia.org", lat, lon, radius, limit);
+    if (res.length) { wikiHostOverride = "en.wikipedia.org"; log("wiki: no ja articles here, using English Wikipedia"); }
+  }
+  return res;
 }
 
 async function wikiExtract(pageid) {
@@ -1054,21 +1081,24 @@ document.getElementById("btnWikiSearch").addEventListener("click", async () => {
     { enableHighAccuracy: true, timeout: 15000 });
 });
 
-/* Auto-discover: while guiding, every 45s look for an unheard article within
-   120m and narrate it. Piggybacks on the smoothed position. */
+/* Auto-discover: while guiding, every 20s look for an unheard article within
+   300m and narrate it (ON by default so stories follow you anywhere). Piggybacks on the smoothed position. */
 async function autoWiki() {
   if (!document.getElementById("chkAutoWiki").checked) return;
   if (!running || smooth.lat === null) return;
   const now = Date.now();
-  if (now - lastAutoWiki < 45000) return;
+  if (now - lastAutoWiki < 20000) return;
   lastAutoWiki = now;
   try {
-    const res = await wikiNearby(smooth.lat, smooth.lon, 120, 5);
+    const res = await wikiNearby(smooth.lat, smooth.lon, 300, 10);
     const fresh = res.find(a => !heardWiki.has(a.pageid));
     if (!fresh) return;
     log(`wiki auto: ${fresh.title} (${fresh.dist.toFixed(0)}m)`);
     playWikiArticle(fresh);
-  } catch (e) { log("wiki auto error: " + e.message); }
+  } catch (e) {
+    log("wiki auto error: " + e.message);
+    lastAutoWiki = now - 10000;   // retry sooner after a network error
+  }
 }
 
 /* JSON editor */
