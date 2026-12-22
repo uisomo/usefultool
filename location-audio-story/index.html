@@ -776,7 +776,8 @@ function buildScript(spot) {
 function speak(spot, done) {
   if (!("speechSynthesis" in window)) { log("no speechSynthesis"); done(); return; }
   const sep = OPT.lang === "en" ? ". " : "。";
-  const title = spot.name && !spot.name.startsWith("__") ? `${spot.name}${sep}` : "";
+  const spokenName = (spot.name || "").replace(/^[^\p{L}\p{N}]+/u, "");   // drop leading emoji
+  const title = spokenName && !spot.name.startsWith("__") ? `${spokenName}${sep}` : "";
   const u = new SpeechSynthesisUtterance(`${title}${buildScript(spot)}`);
   u.lang = spot.lang || ttsLang();
   u.rate = 1.0;
@@ -1056,7 +1057,27 @@ document.getElementById("btnWikiSearch").addEventListener("click", async () => {
     try {
       const res = await wikiNearby(lat, lon, 500, 10);
       box.innerHTML = "";
-      if (!res.length) { box.innerHTML = "<p class='hint'>近くに記事が見つかりません / Nothing nearby.</p>"; return; }
+      if (!res.length) {
+        const places = await osmPlaces(lat, lon, 500).catch(() => []);
+        if (!places.length) { box.innerHTML = "<p class='hint'>近くに記事も名所も見つかりません。ガイドを開始すると地域の話を自動で探します / Nothing nearby — start the guide and it will narrate the area instead.</p>"; return; }
+        for (const p of places.slice(0, 10)) {
+          const div = document.createElement("div");
+          div.className = "spot";
+          div.innerHTML = `<span class="name"></span><span class="dist">${p.dist.toFixed(0)} m</span>`;
+          div.querySelector(".name").textContent = "📍 " + p.name;
+          const play = document.createElement("button");
+          play.textContent = "▶"; play.style.padding = "4px 10px";
+          play.addEventListener("click", async () => {
+            primeAudio(); heardWiki.add(p.id);
+            const text = await osmStoryText(p);
+            if (text) enqueue({ name: p.name, text, lang: ttsLang() });
+          });
+          div.appendChild(play);
+          box.appendChild(div);
+        }
+        log(`osm search: ${places.length} place(s) nearby (no Wikipedia articles)`);
+        return;
+      }
       for (const a of res) {
         const div = document.createElement("div");
         div.className = "spot";
@@ -1081,20 +1102,234 @@ document.getElementById("btnWikiSearch").addEventListener("click", async () => {
     { enableHighAccuracy: true, timeout: 15000 });
 });
 
+/* ================= Fallbacks when Wikipedia has nothing nearby =================
+   Tier 1  Wikipedia within 300m                         (autoWiki)
+   Tier 2  Wikipedia within 2km, narrated as "N m away, to the <dir>"
+   Tier 3  OpenStreetMap named places (historic, shrines, parks, museums,
+           bridges...) within 250m; if the OSM object links to a Wikipedia
+           article, that article's intro is read, else its tags are narrated
+   Tier 4  The district/town you're in (reverse geocode -> Wikipedia intro;
+           with an Anthropic key, Claude tells a short local story instead)
+   Tier 5  Just say where you are, once per area, and keep listening.       */
+
+const KIND_JA = { castle: "城跡", monument: "記念碑", memorial: "記念碑", ruins: "遺跡", archaeological_site: "遺跡",
+  shrine: "神社", place_of_worship: "寺社・教会", museum: "博物館", gallery: "ギャラリー", artwork: "アート作品",
+  viewpoint: "展望スポット", attraction: "名所", park: "公園", garden: "庭園", theatre: "劇場", library: "図書館",
+  townhall: "市役所・役場", marketplace: "市場", tower: "塔", lighthouse: "灯台", bridge: "橋", peak: "山頂",
+  waterfall: "滝", spring: "泉", beach: "ビーチ", zoo: "動物園", theme_park: "テーマパーク", building: "歴史的な建物",
+  wayside_shrine: "祠", wayside_cross: "十字架", city_gate: "城門", tomb: "墓所", battlefield: "古戦場" };
+const KIND_EN = { castle: "castle site", monument: "monument", memorial: "memorial", ruins: "ruins",
+  archaeological_site: "archaeological site", shrine: "shrine", place_of_worship: "place of worship",
+  museum: "museum", gallery: "gallery", artwork: "artwork", viewpoint: "viewpoint", attraction: "attraction",
+  park: "park", garden: "garden", theatre: "theatre", library: "library", townhall: "town hall",
+  marketplace: "marketplace", tower: "tower", lighthouse: "lighthouse", bridge: "bridge", peak: "peak",
+  waterfall: "waterfall", spring: "spring", beach: "beach", zoo: "zoo", theme_park: "theme park",
+  building: "historic building", wayside_shrine: "wayside shrine", wayside_cross: "wayside cross",
+  city_gate: "city gate", tomb: "tomb", battlefield: "battlefield" };
+
+let fallbackBackoffUntil = 0;     // after Overpass/Nominatim errors
+let lastEmptyPos = null;          // where every tier last came up empty
+const heardAreas = new Set();
+
+function dirWord(lat1, lon1, lat2, lon2) {
+  const i = Math.round(bearingDeg(lat1, lon1, lat2, lon2) / 45) % 8;
+  return OPT.lang === "en" ? DIRS_EN[i] : DIRS_JA[i];
+}
+
+async function wikiExtractByTitle(host, title) {
+  const url = `https://${host}/w/api.php?action=query&prop=extracts%7Cpageprops&ppprop=disambiguation` +
+    `&exintro=1&explaintext=1&exsentences=4&redirects=1&titles=${encodeURIComponent(title)}&format=json&origin=*`;
+  const r = await fetch(url);
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  const j = await r.json();
+  const pages = (j.query && j.query.pages) || {};
+  for (const id in pages) {
+    const p = pages[id];
+    if (p.missing !== undefined || (p.pageprops && p.pageprops.disambiguation !== undefined)) continue;
+    if (p.extract) return p.extract;
+  }
+  return "";
+}
+
+/* Tier 3: OpenStreetMap places */
+async function osmPlaces(lat, lon, radius) {
+  const a = `(around:${radius},${lat.toFixed(6)},${lon.toFixed(6)})`;
+  const q = `[out:json][timeout:12];(` +
+    `nwr["historic"]["name"]${a};` +
+    `nwr["tourism"~"^(attraction|museum|gallery|artwork|viewpoint|zoo|theme_park)$"]["name"]${a};` +
+    `nwr["amenity"~"^(place_of_worship|theatre|library|townhall|marketplace)$"]["name"]${a};` +
+    `nwr["leisure"~"^(park|garden)$"]["name"]${a};` +
+    `nwr["man_made"~"^(tower|lighthouse|bridge)$"]["name"]${a};` +
+    `nwr["natural"~"^(peak|waterfall|spring|beach)$"]["name"]${a};` +
+    `);out center tags 40;`;
+  const r = await fetch("https://overpass-api.de/api/interpreter", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: "data=" + encodeURIComponent(q)
+  });
+  if (!r.ok) throw new Error("Overpass HTTP " + r.status);
+  const j = await r.json();
+  return (j.elements || []).map(e => {
+    const la = e.lat ?? (e.center && e.center.lat), lo = e.lon ?? (e.center && e.center.lon);
+    if (la == null) return null;
+    const t = e.tags || {};
+    const kind = t.historic && t.historic !== "yes" ? t.historic
+      : t.tourism || t.amenity || t.leisure || t.man_made || t.natural || (t.historic ? "building" : "attraction");
+    const en = OPT.lang === "en";
+    return {
+      id: "osm:" + e.type + e.id, tags: t, kind,
+      name: (en && t["name:en"]) || t.name,
+      dist: haversine(lat, lon, la, lo), lat: la, lon: lo,
+      score: (t.wikipedia || t.wikidata ? -150 : 0) + (t.historic ? -60 : 0)   // prefer notable ones
+    };
+  }).filter(Boolean).sort((a, b) => (a.dist + a.score) - (b.dist + b.score));
+}
+
+async function osmStoryText(p) {
+  const en = OPT.lang === "en", t = p.tags;
+  // Linked Wikipedia article ("ja:東京駅") gives the best story
+  if (t.wikipedia && t.wikipedia.includes(":")) {
+    const [lang, ...rest] = t.wikipedia.split(":");
+    try {
+      const ex = await wikiExtractByTitle(`${lang}.wikipedia.org`, rest.join(":"));
+      if (ex) return ex;
+    } catch (e) { log("osm->wiki error: " + e.message); }
+  }
+  const kind = (en ? KIND_EN : KIND_JA)[p.kind] || (en ? "point of interest" : "見どころ");
+  const parts = [];
+  const sd = (t.start_date || "").match(/\d{3,4}/);
+  const desc = (en ? (t["description:en"] || t.description) : (t["description:ja"] || t.description)) || "";
+  const dirw = dirWord(smooth.lat, smooth.lon, p.lat, p.lon);
+  parts.push(en
+    ? `A ${kind}, about ${Math.round(p.dist / 10) * 10} meters to the ${dirw}.`   // speak() already reads the name first
+    : `${kind}です。${dirw}におよそ${Math.round(p.dist / 10) * 10}メートルの場所にあります。`);
+  if (sd) parts.push(en ? `It dates from around ${sd[0]}.` : `${sd[0]}年ごろのものといわれます。`);
+  if (t.heritage || t["heritage:operator"]) parts.push(en ? "It is a designated heritage site." : "文化財・遺産に指定されています。");
+  if (desc) parts.push(desc);
+  if (t.inscription) parts.push(en ? `The inscription reads: ${t.inscription}` : `碑文には、${t.inscription}`);
+  if (t.operator && !desc) parts.push(en ? `Managed by ${t.operator}.` : `管理は${t.operator}です。`);
+  return parts.join(en ? " " : "");
+}
+
+/* Tier 4: the area you're standing in */
+async function reverseArea(lat, lon) {
+  const en = OPT.lang === "en";
+  const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=16&addressdetails=1` +
+    `&accept-language=${en ? "en" : "ja"}&lat=${lat.toFixed(5)}&lon=${lon.toFixed(5)}`;
+  const r = await fetch(url);
+  if (!r.ok) throw new Error("Nominatim HTTP " + r.status);
+  const a = (await r.json()).address || {};
+  const names = [a.neighbourhood, a.suburb, a.quarter, a.city_district, a.village, a.town, a.city, a.municipality, a.county]
+    .filter((v, i, arr) => v && arr.indexOf(v) === i);
+  return { names, label: names.slice(0, 3).reverse().join(en ? ", " : " ") || a.state || a.country || "" , country: a.country || "" };
+}
+
+async function aiComplete(user, maxTokens) {
+  const key = aiKeyEl.value.trim();
+  if (!key) return "";
+  const r = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01",
+               "anthropic-dangerous-direct-browser-access": "true" },
+    body: JSON.stringify({ model: "claude-haiku-4-5-20251001", max_tokens: maxTokens, system: aiSystemPrompt(),
+                           messages: [{ role: "user", content: user }] })
+  });
+  if (!r.ok) throw new Error("API " + r.status);
+  const j = await r.json();
+  return (j.content || []).filter(b => b.type === "text").map(b => b.text).join(" ").trim();
+}
+
+async function areaStory(lat, lon) {
+  const en = OPT.lang === "en";
+  const area = await reverseArea(lat, lon);
+  if (!area.label || heardAreas.has(area.label)) return null;
+  heardAreas.add(area.label);
+  const host = en ? "en.wikipedia.org" : "ja.wikipedia.org";
+  for (const n of area.names) {            // most local name first
+    try {
+      const ex = await wikiExtractByTitle(host, n);
+      if (ex) return { name: "📍 " + area.label, text: ex };
+    } catch (e) { log("area wiki error: " + e.message); }
+  }
+  try {
+    const ai = await aiComplete(en
+      ? `I'm walking in ${area.label} (${area.country}). Tell us one interesting thing about this area's history, culture or everyday life.`
+      : `いま${area.label}(${area.country})を歩いています。この地域の歴史・文化・暮らしについて、おもしろい話を一つ教えてください。`, 400);
+    if (ai) return { name: "📍 " + area.label, text: ai };
+  } catch (e) { log("area AI error: " + e.message); }
+  return { name: "📍 " + area.label, text: en
+    ? `You are in ${area.label}. I couldn't find any notable places nearby yet, but I'll keep looking as you walk.`
+    : `いまは${area.label}あたりです。近くに紹介できる名所はまだ見つかっていませんが、歩きながら探し続けます。` };
+}
+
+/* Runs tiers 2-5; returns true if something was enqueued */
+async function discoverFallback(lat, lon) {
+  if (Date.now() < fallbackBackoffUntil) return false;
+  if (lastEmptyPos && haversine(lat, lon, lastEmptyPos.lat, lastEmptyPos.lon) < 100) return false;
+  const en = OPT.lang === "en";
+  try {
+    // Tier 2: farther Wikipedia articles
+    const far = (await wikiNearby(lat, lon, 2000, 10)).find(a => !heardWiki.has(a.pageid));
+    if (far) {
+      heardWiki.add(far.pageid);
+      const ex = await wikiExtract(far.pageid);
+      if (ex) {
+        const intro = en
+          ? `About ${Math.round(far.dist / 10) * 10} meters to the ${dirWord(lat, lon, far.lat, far.lon)}: `
+          : `${dirWord(lat, lon, far.lat, far.lon)}におよそ${Math.round(far.dist / 10) * 10}メートルのところにある話です。`;
+        log(`fallback T2 wiki: ${far.title} (${far.dist.toFixed(0)}m)`);
+        enqueue({ name: far.title, text: intro + ex, lang: ttsLang() });
+        return true;
+      }
+    }
+    // Tier 3: OpenStreetMap places
+    const places = (await osmPlaces(lat, lon, 250)).filter(p => !heardWiki.has(p.id));
+    if (places.length) {
+      const p = places[0];
+      heardWiki.add(p.id);
+      const text = await osmStoryText(p);
+      if (text) {
+        log(`fallback T3 osm: ${p.name} [${p.kind}] (${p.dist.toFixed(0)}m)`);
+        enqueue({ name: p.name, text, lang: ttsLang() });
+        return true;
+      }
+    }
+    // Tier 4/5: the area itself
+    const area = await areaStory(lat, lon);
+    if (area) {
+      log(`fallback T4 area: ${area.name}`);
+      enqueue({ name: area.name, text: area.text, lang: ttsLang() });
+      return true;
+    }
+    lastEmptyPos = { lat, lon };   // nothing new here; don't re-query until we've moved 100m
+    return false;
+  } catch (e) {
+    log("fallback error: " + e.message);
+    fallbackBackoffUntil = Date.now() + 60000;
+    return false;
+  }
+}
+
 /* Auto-discover: while guiding, every 20s look for an unheard article within
-   300m and narrate it (ON by default so stories follow you anywhere). Piggybacks on the smoothed position. */
+   300m and narrate it (ON by default so stories follow you anywhere); when
+   there's none, fall through to the tiers above. Waits for the current
+   narration to finish so stories never pile up. */
 async function autoWiki() {
   if (!document.getElementById("chkAutoWiki").checked) return;
   if (!running || smooth.lat === null) return;
+  if (playing || queue.length) return;
   const now = Date.now();
   if (now - lastAutoWiki < 20000) return;
   lastAutoWiki = now;
   try {
     const res = await wikiNearby(smooth.lat, smooth.lon, 300, 10);
     const fresh = res.find(a => !heardWiki.has(a.pageid));
-    if (!fresh) return;
-    log(`wiki auto: ${fresh.title} (${fresh.dist.toFixed(0)}m)`);
-    playWikiArticle(fresh);
+    if (fresh) {
+      log(`wiki auto: ${fresh.title} (${fresh.dist.toFixed(0)}m)`);
+      playWikiArticle(fresh);
+      return;
+    }
+    await discoverFallback(smooth.lat, smooth.lon);
   } catch (e) {
     log("wiki auto error: " + e.message);
     lastAutoWiki = now - 10000;   // retry sooner after a network error

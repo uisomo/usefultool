@@ -51,6 +51,14 @@ Runs in iPhone Safari — no App Store, no native app needed.
 - **歩きながら自動発見** — ON にすると案内中45秒ごとに周囲120mをチェックし、未読の記事を見つけたら自動で読み上げ
 - 言語設定が English なら**英語版Wikipediaを検索して英語で読み上げ**ます
 
+
+**記事がない場所のフォールバック / When Wikipedia has nothing nearby** (自動発見ON時、上から順に試します):
+1. 半径300mのWikipedia記事
+2. 半径2kmのWikipedia記事 (「北におよそ◯mのところにある話です」と方角・距離つき)
+3. OpenStreetMapの名所(史跡・神社・公園・橋・博物館など)250m以内 — 記事リンクがあればその紹介文、なければ種類・年代・説明を読み上げ
+4. いまいる地区の紹介 (住所→Wikipedia。Anthropic APIキーがあればAIが地域の話を作成)
+5. それも無ければ「いまは◯◯あたりです」と場所だけ伝え、100m動くまで再検索を休止
+
 ### スポット定義 / Spot format
 
 ```json
